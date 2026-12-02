@@ -11,3 +11,7 @@ Release/
 
 # OS files
 .DS_Store
+
+# Host test binary
+tests/test_rm3100
+tests/*.dSYM/

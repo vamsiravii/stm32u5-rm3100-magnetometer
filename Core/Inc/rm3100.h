@@ -1,6 +1,30 @@
 /**
  * @file    rm3100.h
- * @brief   PNI RM3100 Geomagnetic Sensor Driver for STM32U5 HAL — I2C only
+ * @brief   PNI RM3100 Geomagnetic Sensor Driver for STM32U5 HAL — I2C only,
+ *          non-blocking.
+ *
+ * NON-BLOCKING MODEL
+ *   Every function returns straight away; none waits for the bus or the
+ *   sensor. An operation (init, configure, measure) is started by one call
+ *   and then runs in the background:
+ *     - I2C transfers use HAL_I2C_Mem_Read_IT / HAL_I2C_Mem_Write_IT, and
+ *       their completion interrupts move the operation on;
+ *     - waits (10 ms power-up, data-ready) are timed by RM3100_Process(),
+ *       which you call regularly, e.g. on every pass of the main loop.
+ *   When RM3100_IsBusy() turns false, RM3100_GetResult() says how it went,
+ *   and a new measurement is collected with RM3100_GetData().
+ *
+ * REQUIRED HOOK-UP
+ *   1. I2C event and error interrupts enabled for the bus (CubeMX: I2Cx ->
+ *      NVIC Settings -> both ticked).
+ *   2. The HAL callbacks forwarded to the driver (see rm3100_hal_callbacks.c):
+ *        HAL_I2C_MemTxCpltCallback -> RM3100_I2C_TxCpltCallback
+ *        HAL_I2C_MemRxCpltCallback -> RM3100_I2C_RxCpltCallback
+ *        HAL_I2C_ErrorCallback     -> RM3100_I2C_ErrorCallback
+ *   3. RM3100_Process(&dev) called regularly (every 1 ms or more often is
+ *      ideal; it only checks timers and returns).
+ *   Call the start functions and RM3100_Process() from the same context
+ *   (normally the main loop).
  */
 
 #ifndef RM3100_H
@@ -95,20 +119,30 @@
 #define RM3100_I2C_ADDR_10  0x24
 #define RM3100_I2C_ADDR_11  0x26
 
-#define RM3100_HAL_TIMEOUT  10     /* ms */
+/* -----------------------------------------------------------------------
+ * Timing
+ * ----------------------------------------------------------------------- */
+#define RM3100_HAL_TIMEOUT        10   /* ms: longest one I2C transfer may take
+                                          before it is given up (TIMEOUT)     */
+#define RM3100_POWERUP_DELAY_MS   10   /* ms: settle time before Init reads  */
+#define RM3100_OP_TIMEOUT_MS      50   /* ms: limit for init / config ops    */
+#define RM3100_SINGLE_TIMEOUT_MS  50   /* ms: limit for a single measurement
+                                          (conversion ~7 ms at CC=200)       */
+#define RM3100_STATUS_POLL_MS     1    /* ms: STATUS poll interval when the
+                                          DRDY pin is not wired              */
+
+/* Most RM3100 handles the driver can track at once (4 I2C addresses).    */
+#define RM3100_MAX_DEVICES        4
 
 /* -----------------------------------------------------------------------
- * Driver handle — fill this in before calling any API function
+ * Return codes
  * ----------------------------------------------------------------------- */
-typedef struct {
-    I2C_HandleTypeDef  *hi2c;
-    uint8_t             i2cAddr;    /* use one of RM3100_I2C_ADDR_xx above */
-
-    /* DRDY pin — optional but recommended.
-     * Set drdyPort = NULL to fall back to polling the STATUS register.    */
-    GPIO_TypeDef       *drdyPort;
-    uint16_t            drdyPin;
-} RM3100_HandleTypeDef;
+typedef enum {
+    RM3100_OK      =  0,
+    RM3100_ERROR   = -1,
+    RM3100_TIMEOUT = -2,
+    RM3100_BUSY    = -3,   /* an operation is still running */
+} RM3100_Status;
 
 /* -----------------------------------------------------------------------
  * Measurement result
@@ -120,29 +154,66 @@ typedef struct {
     int32_t z;
 } RM3100_Data;
 
-/* -----------------------------------------------------------------------
- * Return codes
- * ----------------------------------------------------------------------- */
-typedef enum {
-    RM3100_OK      =  0,
-    RM3100_ERROR   = -1,
-    RM3100_TIMEOUT = -2,
-} RM3100_Status;
+/* One step of a background operation (internal). */
+typedef struct {
+    uint8_t  type;     /* write, read, timed wait, wait for data-ready */
+    uint8_t  reg;      /* register for write / read                    */
+    uint8_t  len;      /* bytes to write / read                        */
+    uint8_t  txOff;    /* offset of the write data in txBuf            */
+    uint16_t ms;       /* duration of a timed wait                     */
+} RM3100_Step;
 
 /* -----------------------------------------------------------------------
- * Public API
+ * Driver handle
+ * Fill in the first four fields before calling any API function. The
+ * rest belongs to the driver: declare the handle static or initialise it
+ * with = {0} so it starts cleared.
+ * The driver remembers the handle (so the I2C callbacks can find it) from
+ * its first operation until RM3100_DeInit(): it must stay valid that long,
+ * so use a static or global handle, not a local variable.
+ * ----------------------------------------------------------------------- */
+typedef struct {
+    I2C_HandleTypeDef  *hi2c;
+    uint8_t             i2cAddr;    /* use one of RM3100_I2C_ADDR_xx above */
+
+    /* DRDY pin — optional but recommended.
+     * Set drdyPort = NULL to fall back to polling the STATUS register.    */
+    GPIO_TypeDef       *drdyPort;
+    uint16_t            drdyPin;
+
+    /* ---- Driver state: do not modify ---- */
+    volatile bool          busy;       /* operation running                 */
+    volatile RM3100_Status result;     /* outcome of the last operation     */
+    volatile uint8_t       phase;      /* idle, waiting, transfer in flight */
+    uint8_t                op;         /* which operation                   */
+    uint8_t                step;       /* current step                      */
+    uint8_t                nSteps;
+    RM3100_Step            steps[3];
+    uint8_t                txBuf[6];   /* write data (must outlive the IT transfer) */
+    uint8_t                rxBuf[9];   /* read data                         */
+    uint32_t               opStart;    /* HAL tick at operation start       */
+    uint32_t               opTimeout;  /* ms                                */
+    uint32_t               waitStart;  /* HAL tick at start of current wait */
+    uint32_t               xferStart;  /* HAL tick at start of transfer     */
+    uint8_t                revid;      /* last REVID read                   */
+    RM3100_Data            data;       /* last measurement                  */
+    volatile bool          newData;    /* data not yet collected            */
+} RM3100_HandleTypeDef;
+
+/* -----------------------------------------------------------------------
+ * Start an operation — all return immediately.
+ *   RM3100_OK    operation started; watch RM3100_IsBusy()/RM3100_GetResult()
+ *   RM3100_BUSY  another operation is still running; nothing was started
+ *   RM3100_ERROR bad handle, or the I2C peripheral refused the transfer
  * ----------------------------------------------------------------------- */
 
-/** Verify comms by reading REVID. Call once after HAL_I2C_Init(). */
+/** Wait RM3100_POWERUP_DELAY_MS, then read REVID and check it (0x00 or 0xFF
+ *  means no sensor). Start this once after MX_I2Cx_Init(). */
 RM3100_Status RM3100_Init(RM3100_HandleTypeDef *dev);
 
 /** Write the same cycle count to all three axes (default is 200). */
 RM3100_Status RM3100_SetCycleCount(RM3100_HandleTypeDef *dev,
                                     uint16_t cycleCount);
-
-/** Trigger one measurement on all axes, block until done, return results. */
-RM3100_Status RM3100_SingleMeasurement(RM3100_HandleTypeDef *dev,
-                                        RM3100_Data *out);
 
 /** Start continuous measurement mode at the given TMRC rate. */
 RM3100_Status RM3100_StartCMM(RM3100_HandleTypeDef *dev, uint8_t tmrc);
@@ -150,19 +221,67 @@ RM3100_Status RM3100_StartCMM(RM3100_HandleTypeDef *dev, uint8_t tmrc);
 /** Stop continuous measurement mode. */
 RM3100_Status RM3100_StopCMM(RM3100_HandleTypeDef *dev);
 
-/** Returns true when a fresh measurement is available. */
-bool RM3100_DataReady(RM3100_HandleTypeDef *dev);
+/** Trigger one measurement on all axes, wait for data-ready (DRDY pin or
+ *  STATUS polling, up to RM3100_SINGLE_TIMEOUT_MS) and read X/Y/Z.
+ *  Collect the result with RM3100_GetData(). */
+RM3100_Status RM3100_StartSingleMeasurement(RM3100_HandleTypeDef *dev);
 
-/** Read the 9 result bytes from MX/MY/MZ. Call after DataReady() == true. */
-RM3100_Status RM3100_ReadData(RM3100_HandleTypeDef *dev, RM3100_Data *out);
+/** For continuous mode: wait for data-ready (up to timeoutMs) and read
+ *  X/Y/Z. With the DRDY pin high already, the read starts at once.
+ *  Collect the result with RM3100_GetData(). */
+RM3100_Status RM3100_StartRead(RM3100_HandleTypeDef *dev, uint32_t timeoutMs);
+
+/** Read REVID; collect it with RM3100_GetRevID(). */
+RM3100_Status RM3100_ReadRevID(RM3100_HandleTypeDef *dev);
+
+/** Make the driver forget the handle (e.g. before it goes out of scope).
+ *  RM3100_BUSY if an operation is still running (nothing changed). */
+RM3100_Status RM3100_DeInit(RM3100_HandleTypeDef *dev);
+
+/* -----------------------------------------------------------------------
+ * Keep operations moving
+ * ----------------------------------------------------------------------- */
+
+/** Call regularly (main loop). Times the waits, polls data-ready, retries a
+ *  transfer the bus was too busy to start, and enforces the timeouts.
+ *  Never waits itself. */
+void RM3100_Process(RM3100_HandleTypeDef *dev);
+
+/** Forward the HAL I2C callbacks here. Each returns true if the transfer
+ *  belonged to an RM3100 handle, false otherwise (pass it on to other
+ *  drivers on the same bus). */
+bool RM3100_I2C_TxCpltCallback(I2C_HandleTypeDef *hi2c);
+bool RM3100_I2C_RxCpltCallback(I2C_HandleTypeDef *hi2c);
+bool RM3100_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c);
+
+/* -----------------------------------------------------------------------
+ * Results — all return immediately
+ * ----------------------------------------------------------------------- */
+
+/** true while an operation is running. */
+bool RM3100_IsBusy(const RM3100_HandleTypeDef *dev);
+
+/** Outcome of the last operation: RM3100_OK, RM3100_ERROR, RM3100_TIMEOUT,
+ *  or RM3100_BUSY while it is still running.
+ *  After RM3100_TIMEOUT from a transfer that never finished, the I2C bus is
+ *  stuck: re-initialise the I2C peripheral (HAL_I2C_DeInit + HAL_I2C_Init)
+ *  before the next operation. */
+RM3100_Status RM3100_GetResult(const RM3100_HandleTypeDef *dev);
+
+/** true when a measurement is waiting to be collected with GetData(). */
+bool RM3100_DataReady(const RM3100_HandleTypeDef *dev);
+
+/** Copy the latest measurement into *out. Returns true if it is new since
+ *  the last call, false if there is nothing new (*out is then unchanged). */
+bool RM3100_GetData(RM3100_HandleTypeDef *dev, RM3100_Data *out);
+
+/** REVID from the last Init or ReadRevID. */
+uint8_t RM3100_GetRevID(const RM3100_HandleTypeDef *dev);
 
 /**
  * Convert a raw axis count to microtesla.
  * Pass the same cycleCount you used when taking the measurement.
  */
 float RM3100_ToMicroTesla(int32_t raw, uint16_t cycleCount);
-
-/** Read REVID — handy sanity check during bring-up. */
-RM3100_Status RM3100_ReadRevID(RM3100_HandleTypeDef *dev, uint8_t *revid);
 
 #endif /* RM3100_H */
