@@ -25,10 +25,15 @@
 
 /* -----------------------------------------------------------------------
  * CMM register bits
+ * Bit 7 LDM | 6 CMZ | 5 CMY | 4 CMX | 3 DRDM1 | 2 DRDM0 | 1 ALARM | 0 START
+ * (RM3100 User Manual, section 5.2 and Table 5-3). DRDM = 00 raises DRDY
+ * only together with an alarm, so it must not be left at 00 when the alarm
+ * feature is unused.
  * ----------------------------------------------------------------------- */
 #define RM3100_CMM_START        (1 << 0)
-#define RM3100_CMM_DRDM_ALL     (0 << 1)  /* DRDY after all requested axes */
-#define RM3100_CMM_DRDM_ANY     (1 << 1)  /* DRDY after any single axis    */
+#define RM3100_CMM_ALARM        (1 << 1)
+#define RM3100_CMM_DRDM_ANY     (1 << 2)  /* DRDM=01: DRDY after any single axis    */
+#define RM3100_CMM_DRDM_ALL     (2 << 2)  /* DRDM=10: DRDY after all requested axes */
 #define RM3100_CMM_CMX          (1 << 4)
 #define RM3100_CMM_CMY          (1 << 5)
 #define RM3100_CMM_CMZ          (1 << 6)
